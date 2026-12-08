@@ -1,0 +1,369 @@
+
+cat > /root/mariadb-web-setup.sh <<'SCRIPT'
+#!/bin/bash
+set -Eeuo pipefail
+
+WORK="/root/mariadb-fix"
+DATADIR="/var/lib/mariadb"
+SOCKET="/run/mysqld/mysqld.sock"
+
+trap 'echo; echo "INSTALLATION FAILED at line $LINENO"; exit 1' ERR
+
+echo "================================================"
+echo " JHOELSOFT COMPLETE SERVER INSTALLER"
+echo " MariaDB + Apache + PHP + phpMyAdmin"
+echo "================================================"
+
+if [ "$(id -u)" != "0" ]; then
+    echo "ERROR: Run as root."
+    exit 1
+fi
+
+if [ "$(dpkg --print-architecture)" != "arm64" ]; then
+    echo "ERROR: ARM64 architecture required."
+    exit 1
+fi
+
+echo
+echo "[1/10] Preparing system..."
+
+apt-get update
+apt-get install -y ca-certificates curl wget python3 \
+    dpkg-dev openssl apache2-utils
+
+echo
+echo "[2/10] Creating MariaDB system user..."
+
+if ! getent group mysql >/dev/null 2>&1; then
+    groupadd --system mysql
+fi
+
+if ! id mysql >/dev/null 2>&1; then
+    useradd --system --gid mysql \
+        --home-dir /nonexistent \
+        --shell /usr/sbin/nologin mysql
+fi
+
+echo "mysql user and group ready."
+
+echo
+echo "[3/10] Preparing patched MariaDB package..."
+
+mkdir -p "$WORK"
+cd "$WORK"
+
+rm -rf package-root
+rm -f mariadb-server_*.deb mariadb-server-patched.deb
+
+apt-get download mariadb-server
+
+DEB="$(find "$WORK" -maxdepth 1 -name 'mariadb-server_*.deb' -print -quit)"
+
+if [ -z "$DEB" ]; then
+    echo "ERROR: MariaDB download failed."
+    exit 1
+fi
+
+echo "Downloaded package: $DEB"
+
+dpkg-deb -R "$DEB" "$WORK/package-root"
+
+python3 - "$WORK/package-root/DEBIAN/preinst" <<'PY'
+import sys
+
+path = sys.argv[1]
+
+with open(path, "r") as f:
+    content = f.read()
+
+old = '''df_available_blocks="$(LC_ALL=C BLOCKSIZE='' df --output=avail "$mariadb_datadir" | tail -n 1)"'''
+
+new = '''df_available_blocks="$(LC_ALL=C BLOCKSIZE='' df --output=avail "$mariadb_datadir" | awk 'NR==2 {print $1}')"'''
+
+if new in content:
+    print("Proot patch already present.")
+elif old in content:
+    content = content.replace(old, new, 1)
+    with open(path, "w") as f:
+        f.write(content)
+    print("SUCCESS: Applied Proot awk patch.")
+elif "df_available_blocks=" in content:
+    print("ERROR: Unknown MariaDB preinst implementation.")
+    print("Installer stopped to avoid an unsafe package installation.")
+    sys.exit(1)
+else:
+    print("No matching disk-space check found; checking package script.")
+    if "tail -n 1" in content:
+        print("ERROR: Unpatched tail command detected.")
+        sys.exit(1)
+    print("No problematic tail command detected.")
+PY
+
+echo
+echo "Building patched package..."
+
+dpkg-deb -b "$WORK/package-root" "$WORK/mariadb-server-patched.deb"
+
+echo
+echo "[4/10] Installing MariaDB server..."
+
+apt-get install -y --reinstall \
+    "$WORK/mariadb-server-patched.deb" mariadb-client
+
+echo
+echo "Locating MariaDB server binary..."
+
+MARIADBD="$(command -v mariadbd || true)"
+
+if [ -z "$MARIADBD" ]; then
+    for candidate in /usr/sbin/mariadbd /usr/bin/mariadbd /usr/libexec/mariadbd; do
+        if [ -x "$candidate" ]; then
+            MARIADBD="$candidate"
+            break
+        fi
+    done
+fi
+
+if [ -z "$MARIADBD" ]; then
+    MARIADBD="$(find /usr -type f -name mariadbd -perm /111 -print -quit 2>/dev/null || true)"
+fi
+
+if [ -z "$MARIADBD" ]; then
+    echo "ERROR: mariadbd binary still missing."
+    dpkg -L mariadb-server
+    exit 1
+fi
+
+echo "MariaDB binary: $MARIADBD"
+"$MARIADBD" --version
+
+echo
+echo "[5/10] Preparing database directory..."
+
+mkdir -p "$DATADIR" /run/mysqld
+
+chown -R mysql:mysql "$DATADIR"
+chown mysql:mysql /run/mysqld
+
+if [ ! -d "$DATADIR/mysql" ]; then
+    echo "Initializing fresh database..."
+    mariadb-install-db --user=mysql --datadir="$DATADIR"
+else
+    echo "Initialized database detected."
+fi
+
+echo
+echo "[6/10] Starting MariaDB..."
+
+if ! mariadb-admin --socket="$SOCKET" ping >/dev/null 2>&1; then
+    mariadbd-safe \
+        --user=mysql \
+        --datadir="$DATADIR" \
+        --socket="$SOCKET" \
+        --pid-file=/run/mysqld/mysqld.pid &
+fi
+
+READY=0
+
+for i in $(seq 1 30); do
+    if mariadb-admin --socket="$SOCKET" ping >/dev/null 2>&1; then
+        READY=1
+        break
+    fi
+
+    echo "Waiting for MariaDB... $i/30"
+    sleep 1
+done
+
+if [ "$READY" != "1" ]; then
+    echo "ERROR: MariaDB startup failed."
+    echo "Try: $MARIADBD --user=mysql --datadir=$DATADIR --socket=$SOCKET --console"
+    exit 1
+fi
+
+mariadb-admin --socket="$SOCKET" ping
+
+echo
+echo "[7/10] Creating database administrator..."
+
+mariadb --socket="$SOCKET" <<'SQL'
+CREATE USER IF NOT EXISTS 'jhoeladmin'@'localhost'
+IDENTIFIED BY '1234';
+
+ALTER USER 'jhoeladmin'@'localhost'
+IDENTIFIED BY '1234';
+
+GRANT ALL PRIVILEGES ON *.* TO 'jhoeladmin'@'localhost'
+WITH GRANT OPTION;
+
+FLUSH PRIVILEGES;
+SQL
+
+echo "Admin account configured."
+
+echo
+echo "[8/10] Installing Apache, PHP and phpMyAdmin..."
+
+echo "phpmyadmin phpmyadmin/dbconfig-install boolean false" \
+    | debconf-set-selections
+
+echo "phpmyadmin phpmyadmin/reconfigure-webserver multiselect apache2" \
+    | debconf-set-selections
+
+DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    apache2 \
+    php \
+    libapache2-mod-php \
+    php-mysql \
+    php-mbstring \
+    php-zip \
+    php-gd \
+    php-curl \
+    php-xml \
+    php-intl \
+    phpmyadmin \
+    openssl \
+    curl
+
+echo
+echo "[9/10] Configuring Apache and phpMyAdmin..."
+
+mkdir -p /run/apache2
+
+# Disable port 80; use port 8080.
+sed -i -E \
+    's/^[[:space:]]*Listen[[:space:]]+80([[:space:]]*)$/# Listen 80\1/' \
+    /etc/apache2/ports.conf
+
+if ! grep -Eq '^[[:space:]]*Listen[[:space:]]+8080([[:space:]]|$)' /etc/apache2/ports.conf; then
+    echo "Listen 8080" >> /etc/apache2/ports.conf
+fi
+
+cat > /etc/apache2/sites-available/jhoelsoft-8080.conf <<'VHOST'
+<VirtualHost *:8080>
+    ServerName localhost
+    DocumentRoot /var/www/html
+
+    <Directory /var/www/html>
+        Options FollowSymLinks
+        AllowOverride All
+        Require all granted
+    </Directory>
+
+    ErrorLog ${APACHE_LOG_DIR}/jhoelsoft-error.log
+    CustomLog ${APACHE_LOG_DIR}/jhoelsoft-access.log combined
+</VirtualHost>
+VHOST
+
+a2dissite 000-default >/dev/null 2>&1 || true
+a2ensite jhoelsoft-8080
+
+if [ -f /etc/phpmyadmin/apache.conf ]; then
+    ln -sf /etc/phpmyadmin/apache.conf \
+        /etc/apache2/conf-available/phpmyadmin.conf
+
+    sed -i 's/Require local/Require all granted/g' \
+        /etc/phpmyadmin/apache.conf
+
+    a2enconf phpmyadmin
+else
+    echo "ERROR: phpMyAdmin Apache configuration missing."
+    exit 1
+fi
+
+a2enmod rewrite
+
+if ! grep -q '^ServerName localhost' /etc/apache2/apache2.conf; then
+    echo "ServerName localhost" >> /etc/apache2/apache2.conf
+fi
+
+echo
+echo "Generating phpMyAdmin security secret..."
+
+SECRET="$(openssl rand -hex 32)"
+
+python3 - "$SECRET" <<'PY'
+import re
+import sys
+
+path = "/etc/phpmyadmin/config.inc.php"
+secret = sys.argv[1]
+
+with open(path, "r") as f:
+    content = f.read()
+
+replacement = "$cfg['blowfish_secret'] = '" + secret + "';"
+
+pattern = r"(?m)^\s*\$cfg\['blowfish_secret'\]\s*=\s*(['\"]).*?\1\s*;"
+
+if re.search(pattern, content):
+    content = re.sub(pattern, replacement, content, count=1)
+else:
+    content = content.replace("<?php", "<?php\n" + replacement, 1)
+
+with open(path, "w") as f:
+    f.write(content)
+
+print("phpMyAdmin security secret configured.")
+PY
+
+echo
+echo "[10/10] Testing and starting Apache..."
+
+apache2ctl configtest
+
+if pgrep -x apache2 >/dev/null 2>&1; then
+    apachectl -k graceful
+else
+    apachectl -k start
+fi
+
+sleep 3
+
+echo
+echo "=============================================="
+echo " FINAL INSTALLATION TEST"
+echo "=============================================="
+
+echo
+echo "MariaDB:"
+mariadb-admin --socket="$SOCKET" ping
+
+echo
+echo "MariaDB version:"
+"$MARIADBD" --version
+
+echo
+echo "Admin account:"
+mariadb --socket="$SOCKET" -e \
+"SELECT User,Host FROM mysql.user WHERE User='jhoeladmin';"
+
+echo
+echo "Apache configuration:"
+apache2ctl configtest
+
+echo
+echo "PHP:"
+php -v | head -n 1
+
+echo
+echo "phpMyAdmin HTTP test:"
+curl -s -o /dev/null -w "HTTP status: %{http_code}\n" \
+    http://127.0.0.1:8080/phpmyadmin/
+
+echo
+echo "=============================================="
+echo " JHOELSOFT INSTALLATION FINISHED"
+echo "=============================================="
+echo "Database : MariaDB"
+echo "Admin    : jhoeladmin"
+echo "Password : 1234"
+echo "Apache   : Port 8080"
+echo "URL      : http://PHONE-IP:8080/phpmyadmin"
+echo "=============================================="
+SCRIPT
+
+chmod +x /root/mariadb-web-setup.sh
+
+echo "JHOELSOFT complete installer created."
+bash mariadb-web-setup.sh
